@@ -2,6 +2,10 @@
 img_*
 seg_*
 
+/datasets2
+/datasets3
+
+
 /tumkatalog
 /models
 /logs
@@ -17,9 +21,9 @@ kurtarma_history.py
 /.vscode
 /__pycache__
 datasets.zip
-gan_gecis_plani.md
-gan.ipynb
+
 colab_unet_binary_segmentasyon.ipynb
 colab_vton_gan_egitim.ipynb
-gan.ipynb
+
 tumkatalog*
+

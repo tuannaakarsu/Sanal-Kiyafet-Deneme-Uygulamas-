@@ -27,21 +27,106 @@ if os.name == "nt":
 import mediapipe as mp
 
 
+import math
+import time
+
+
+class OneEuroFilter:
+    """
+    Canlı video keypoint titremesini önleyen One Euro Filter:
+    - Yavaş/sabit duruşta güçlü yumuşatma (titreme sıfıra yakın)
+    - Hızlı harekette düşük gecikme (kollar/gövde geriden gelmez)
+    - Visibility düşükse son iyi değeri sönümleyerek korur.
+    """
+    def __init__(self, min_cutoff: float = 1.4, beta: float = 0.015, d_cutoff: float = 1.0, vis_thresh: float = 0.30):
+        self.min_cutoff = float(min_cutoff)
+        self.beta = float(beta)
+        self.d_cutoff = float(d_cutoff)
+        self.vis_thresh = float(vis_thresh)
+        self.x_prev = None
+        self.dx_prev = None
+        self.t_prev = None
+
+    @staticmethod
+    def _alpha(cutoff, dt):
+        tau = 1.0 / (2.0 * math.pi * np.maximum(cutoff, 1e-4))
+        return 1.0 / (1.0 + tau / max(dt, 1e-4))
+
+    def reset(self):
+        self.x_prev = None
+        self.dx_prev = None
+        self.t_prev = None
+
+    def __call__(self, kps: np.ndarray, t: float = None) -> np.ndarray:
+        if t is None:
+            t = time.perf_counter()
+        kps = kps.astype(np.float32).copy()
+        if self.x_prev is None or self.x_prev.shape != kps.shape:
+            self.x_prev = kps.copy()
+            self.dx_prev = np.zeros_like(kps[:, :2], dtype=np.float32)
+            self.t_prev = t
+            return kps
+
+        dt = max(1e-3, min(0.25, t - self.t_prev))
+        self.t_prev = t
+
+        xy = kps[:, :2]
+        vis = kps[:, 2:3]
+        prev_xy = self.x_prev[:, :2]
+
+        # Görünürlüğü düşük eklemlerde son güvenilir konuma doğru sönümle
+        low_vis = (vis < self.vis_thresh)
+        xy_eff = np.where(low_vis, 0.85 * prev_xy + 0.15 * xy, xy)
+
+        dx = (xy_eff - prev_xy) / dt
+        a_d = self._alpha(self.d_cutoff, dt)
+        dx_hat = a_d * dx + (1.0 - a_d) * self.dx_prev
+
+        cutoff = self.min_cutoff + self.beta * np.abs(dx_hat)
+        a_x = self._alpha(cutoff, dt)
+        xy_hat = a_x * xy_eff + (1.0 - a_x) * prev_xy
+
+        out = kps.copy()
+        out[:, :2] = xy_hat
+        out[:, 2:3] = 0.6 * vis + 0.4 * self.x_prev[:, 2:3]
+
+        self.x_prev = out.copy()
+        self.dx_prev = dx_hat
+        return out
+
+
 class PoseEstimator:
-    def __init__(self, static_image_mode=True):
+    def __init__(self, static_image_mode=True, model_complexity=None, fast_live=False):
         self.mp_pose = None
         self.pose = None
         self.face_detector = None
         self.mp_drawing = None
         self.available = False
         self.error_message = ""
+        self.fast_live = bool(fast_live)
+        self.last_z = None
+
+        if model_complexity is None:
+            model_complexity = 0 if self.fast_live else 1
+        if self.fast_live:
+            static_image_mode = False
 
         try:
             self.mp_pose = mp.solutions.pose
-            # Sprint 2 Baseline uyumlu model_complexity=1: Omuz ve kalça eklemlerinde
-            # en dengeli ve simetrik sonuçları üretir (aşırı uç sapmaları önler).
-            self.pose = self.mp_pose.Pose(static_image_mode=static_image_mode, model_complexity=1)
-            if hasattr(mp.solutions, "face_detection"):
+            try:
+                self.pose = self.mp_pose.Pose(
+                    static_image_mode=static_image_mode,
+                    model_complexity=int(model_complexity),
+                    smooth_landmarks=(not static_image_mode),
+                )
+            except Exception:
+                # Lite modeli indirilemezse yereldeki model_complexity=1'e otomatik dus
+                self.pose = self.mp_pose.Pose(
+                    static_image_mode=static_image_mode,
+                    model_complexity=1,
+                    smooth_landmarks=(not static_image_mode),
+                )
+            if (not self.fast_live) and hasattr(mp.solutions, "face_detection"):
                 self.face_detector = mp.solutions.face_detection.FaceDetection(
                     model_selection=1, min_detection_confidence=0.4
                 )
@@ -56,6 +141,15 @@ class PoseEstimator:
 
         h, w, _ = image.shape
         image_rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+
+        # Canlı video modu: tek geçişli Lite Pose (TTA ve face_detector kapalı, ~5-6x daha hızlı)
+        if self.fast_live:
+            res = self.pose.process(image_rgb)
+            if not res.pose_landmarks:
+                return None
+            kps = self._landmarks_to_array(res.pose_landmarks, w, h)
+            self.last_z = np.array([lm.z for lm in res.pose_landmarks.landmark], dtype=np.float32)
+            return kps, res.pose_landmarks
 
         # 1. Öncelikle tam görsel üzerinde iskelet tespiti (kırpma kaynaklı omuz/kalça kaymasını önler)
         kps_full, lms_full = self._process_tta(image_rgb)
@@ -156,8 +250,9 @@ class PoseEstimator:
 
     def render_openpose_map(self, image, thickness=6, joint_radius=5, keypoints=None):
         """
-        Siyah fonda OpenPose-benzeri renkli iskelet haritasi uretir.
-        MediaPipe keypointlerini kullanir.
+        Siyah fonda VITON-HD / OpenPose-18 topolojisi ve renk paletiyle uyumlu iskelet haritası üretir.
+        MediaPipe Pose keypointlerini OpenPose-18 (Nose, Neck, R/L Shoulder, Elbow, Wrist, Hip, Knee, Ankle)
+        eklem yapısına dönüştürür.
         """
         h, w = image.shape[:2]
         canvas = np.zeros((h, w, 3), dtype=np.uint8)
@@ -167,45 +262,76 @@ class PoseEstimator:
                 return canvas
             keypoints, _ = keypoints_and_landmarks
 
-        # MediaPipe Pose indexleri ile ust-govde + alt-govde zincirleri.
-        edges = [
-            (0, 11), (0, 12),           # nose -> shoulders
-            (11, 12),                   # shoulder line
-            (11, 13), (13, 15),         # left arm
-            (12, 14), (14, 16),         # right arm
-            (11, 23), (12, 24),         # torso sides
-            (23, 24),                   # hip line
-            (23, 25), (25, 27),         # left leg
-            (24, 26), (26, 28),         # right leg
+        if len(keypoints) < 25:
+            return canvas
+
+        # OpenPose-18 sanal Neck noktası = sol ve sağ omuz (11, 12) orta noktası
+        neck_pt = None
+        if keypoints[11][2] >= 0.2 and keypoints[12][2] >= 0.2:
+            neck_pt = (
+                (keypoints[11][0] + keypoints[12][0]) * 0.5,
+                (keypoints[11][1] + keypoints[12][1]) * 0.5,
+                min(keypoints[11][2], keypoints[12][2]),
+            )
+
+        def _get_pt(idx):
+            if idx == "neck":
+                return neck_pt
+            if len(keypoints) > idx and keypoints[idx][2] >= 0.2:
+                return keypoints[idx]
+            return None
+
+        # OpenPose-18 bağlantıları ve standart OpenPose BGR renk paleti
+        limbs = [
+            ("neck", 12, (0, 85, 255)),    # Neck -> RShoulder
+            (12, 14, (0, 170, 255)),       # RShoulder -> RElbow
+            (14, 16, (0, 255, 255)),       # RElbow -> RWrist
+            ("neck", 11, (0, 255, 170)),   # Neck -> LShoulder
+            (11, 13, (0, 255, 85)),        # LShoulder -> LElbow
+            (13, 15, (0, 255, 0)),         # LElbow -> LWrist
+            ("neck", 24, (85, 255, 0)),    # Neck -> RHip
+            (24, 26, (170, 255, 0)),       # RHip -> RKnee
+            (26, 28, (255, 255, 0)),       # RKnee -> RAnkle
+            ("neck", 23, (255, 170, 0)),   # Neck -> LHip
+            (23, 25, (255, 85, 0)),        # LHip -> LKnee
+            (25, 27, (255, 0, 0)),         # LKnee -> LAnkle
+            ("neck", 0, (0, 0, 255)),      # Neck -> Nose
         ]
 
-        # OpenPose benzeri renk paleti (BGR).
-        palette = [
-            (255, 0, 255), (255, 80, 0), (255, 160, 0), (255, 255, 0),
-            (160, 255, 0), (0, 255, 0), (0, 255, 120), (0, 255, 255),
-            (0, 180, 255), (0, 100, 255), (0, 0, 255), (120, 0, 255),
+        for a, b, color in limbs:
+            pa = _get_pt(a)
+            pb = _get_pt(b)
+            if pa is None or pb is None:
+                continue
+            cv2.line(
+                canvas,
+                (int(pa[0]), int(pa[1])),
+                (int(pb[0]), int(pb[1])),
+                color,
+                thickness,
+                lineType=cv2.LINE_AA,
+            )
+
+        joint_colors = [
+            (0, (0, 0, 255)),
+            ("neck", (0, 85, 255)),
+            (12, (0, 170, 255)),
+            (14, (0, 255, 255)),
+            (16, (0, 255, 170)),
+            (11, (0, 255, 85)),
+            (13, (0, 255, 0)),
+            (15, (85, 255, 0)),
+            (24, (170, 255, 0)),
+            (26, (255, 255, 0)),
+            (28, (255, 170, 0)),
+            (23, (255, 85, 0)),
+            (25, (255, 0, 0)),
+            (27, (255, 0, 85)),
         ]
-
-        for i, (a, b) in enumerate(edges):
-            if len(keypoints) <= max(a, b):
-                continue
-            xa, ya, va = keypoints[a]
-            xb, yb, vb = keypoints[b]
-            if va < 0.2 or vb < 0.2:
-                continue
-            p1 = (int(xa), int(ya))
-            p2 = (int(xb), int(yb))
-            color = palette[i % len(palette)]
-            cv2.line(canvas, p1, p2, color, thickness, lineType=cv2.LINE_AA)
-
-        for i in [0, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28]:
-            if len(keypoints) <= i:
-                continue
-            x, y, v = keypoints[i]
-            if v < 0.2:
-                continue
-            color = palette[i % len(palette)]
-            cv2.circle(canvas, (int(x), int(y)), joint_radius, color, -1, lineType=cv2.LINE_AA)
+        for idx, color in joint_colors:
+            pt = _get_pt(idx)
+            if pt is not None:
+                cv2.circle(canvas, (int(pt[0]), int(pt[1])), joint_radius, color, -1, lineType=cv2.LINE_AA)
 
         return canvas
 

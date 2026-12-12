@@ -7,11 +7,20 @@ import torch
 import torchvision.transforms as T
 from PIL import Image
 
-from model import TryOnGenerator
+from model import TryOnGenerator, TryOnGeneratorV3
 from modelunet import UNet
-from posetespiti import PoseEstimator
+from posetespiti import PoseEstimator, OneEuroFilter
 from vucut_analizi import BodyParser, PersonInstanceSegmenter, restore_neck_skin, refine_person_instance, create_occlusion_mask
 from kıyafetigiydir import warp_clothes
+from mesh_warp import estimate_body_yaw, OrientationStateMachine
+from beden_oneri import (
+    BodyMeasurements,
+    SIZES_ORDER,
+    recommend_size,
+    compute_fit_warp_params,
+)
+from manken_olusturucu import SKIN_TONE_TARGETS, generate_custom_mannequin
+from urun_cekici import fetch_cloth_from_url
 from segmentasyon import (
     segment_cloth_auto,
     segment_cloth_rembg,
@@ -29,19 +38,37 @@ DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
 def get_best_generator_path():
     import glob
-    # 1. Öncelik: Yeni 50 epoch modeli
-    if os.path.exists("models/generator_epoch_50.pth"):
-        return "models/generator_epoch_50.pth"
-    # 2. Öncelik: En yüksek numaralı generator checkpoint'i
-    ckpts = glob.glob("models/generator_epoch_*.pth")
-    if ckpts:
+    def _sort_ckpts(pattern, prefix):
+        ckpts = glob.glob(pattern)
+        if not ckpts:
+            return None
         def extract_num(p):
             try:
-                return int(os.path.basename(p).replace("generator_epoch_", "").replace(".pth", ""))
-            except:
+                return int(os.path.basename(p).replace(prefix, "").replace(".pth", ""))
+            except Exception:
                 return -1
         ckpts.sort(key=extract_num)
         return ckpts[-1]
+
+    # 1. Öncelik: Yeni V4 EMA (En yüksek görsel kalite - 384x512) modelleri
+    v4_ema_best = _sort_ckpts("models/generator_v4_ema_epoch_*.pth", "generator_v4_ema_epoch_")
+    if v4_ema_best:
+        return v4_ema_best
+    # 2. Öncelik: Yeni V4 (Canlı Hizalı 384x512) modelleri
+    v4_best = _sort_ckpts("models/generator_v4_epoch_*.pth", "generator_v4_epoch_")
+    if v4_best:
+        return v4_best
+    # 2. Öncelik: V3 (384x512) modelleri
+    v3_best = _sort_ckpts("models/generator_v3_epoch_*.pth", "generator_v3_epoch_")
+    if v3_best:
+        return v3_best
+    # 2. Öncelik: Eski 50 epoch modeli
+    if os.path.exists("models/generator_epoch_50.pth"):
+        return "models/generator_epoch_50.pth"
+    # 3. Öncelik: En yüksek numaralı eski generator checkpoint'i
+    v2_best = _sort_ckpts("models/generator_epoch_*.pth", "generator_epoch_")
+    if v2_best:
+        return v2_best
     return "models/generator_epoch_25.pth"
 
 GENERATOR_PATH = get_best_generator_path()
@@ -55,10 +82,12 @@ def load_generator(path: str):
     import os
     if not os.path.exists(path):
         return None
-    model = TryOnGenerator()
+    is_v3 = ("generator_v3" in os.path.basename(path)) or ("generator_v4" in os.path.basename(path))
+    model = TryOnGeneratorV3() if is_v3 else TryOnGenerator()
     try:
         model.load_state_dict(torch.load(path, map_location=DEVICE))
         model.to(DEVICE).eval()
+        model.is_v3 = is_v3
         return model
     except Exception as e:
         print(f"Generator yüklenemedi ({path}): {e}")
@@ -68,6 +97,11 @@ def load_generator(path: str):
 @st.cache_resource
 def load_pose_estimator():
     return PoseEstimator(static_image_mode=True)
+
+
+@st.cache_resource
+def load_live_pose_estimator():
+    return PoseEstimator(fast_live=True)
 
 
 @st.cache_resource
@@ -94,7 +128,6 @@ def load_unet():
 
 norm_transform = T.Compose(
     [
-        T.Resize(SIZE),
         T.ToTensor(),
         T.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5)),
     ]
@@ -246,9 +279,9 @@ def _apply_photometric_relighting_and_3d_shading(cloth_rgb, mask_binary, orig_pe
 
             # Nötr gün ışığı referans ten değerleri (OpenCV 8-bit LAB: L in 0..255, a/b in 0..255, 128=nötr)
             l_ref, a_ref, b_ref = 152.0, 139.0, 142.0
-            delta_l = float(np.clip((l_skin - l_ref) * 0.12, -9.0, 9.0))
-            delta_a = float(np.clip((a_skin - a_ref) * 0.14, -5.5, 5.5))
-            delta_b = float(np.clip((b_skin - b_ref) * 0.14, -7.5, 7.5))
+            delta_l = float(np.clip((l_skin - l_ref) * 0.22, -18.0, 16.0))
+            delta_a = float(np.clip((a_skin - a_ref) * 0.18, -7.0, 7.0))
+            delta_b = float(np.clip((b_skin - b_ref) * 0.18, -9.0, 9.0))
 
             cloth_lab[:, :, 0] = np.clip(cloth_lab[:, :, 0] + delta_l, 0.0, 255.0)
             cloth_lab[:, :, 1] = np.clip(cloth_lab[:, :, 1] + delta_a, 0.0, 255.0)
@@ -313,7 +346,7 @@ def autonomous_hybrid_fusion(person_bgr, warped_cloth, warped_mask, gan_result_i
     clean_person_bgr = person_bgr.copy()
 
     # 1. Instance İzolasyonu ve Agnostic Eski Kıyafet Temizliği
-    instance_mask, parse_clean = refine_person_instance(parse_map, keypoints, person_bgr.shape, person_instance_mask=person_instance_mask)
+    instance_mask, parse_clean = refine_person_instance(parse_map, keypoints, person_bgr.shape, person_instance_mask=person_instance_mask, person_bgr=person_bgr)
 
     if parse_clean is not None and parse_clean.shape[:2] == (h, w):
         old_clothes = ((parse_clean == 4) & (instance_mask > 0)).astype(np.uint8) * 255
@@ -364,8 +397,8 @@ def autonomous_hybrid_fusion(person_bgr, warped_cloth, warped_mask, gan_result_i
                     if len(s_xs) >= 6:
                         between_skin[ry, max(0, int(s_xs[0]) - 8):min(neck_skin_roi.shape[1], int(s_xs[-1]) + 9)] = True
 
-                dark_strap = (blackhat > 20) & (roi_gray < (skin_luma - 26.0))
-                white_strap = (tophat > 12) & (roi_gray > max(172.0, skin_luma + 22.0)) & (roi_sat < 38) & roi_inst
+                dark_strap = (blackhat > 18) & (roi_gray < (skin_luma - 22.0))
+                white_strap = (tophat > 10) & (roi_gray > max(168.0, skin_luma + 18.0)) & (roi_sat < 45) & roi_inst
                 strap_cand = (
                     between_skin &
                     (roi_hp_guard == 0) &
@@ -434,7 +467,9 @@ def autonomous_hybrid_fusion(person_bgr, warped_cloth, warped_mask, gan_result_i
                     parse_clean,
                     y_sh,
                     instance_mask=instance_mask,
-                    hem_y_max=hem_y_max
+                    hem_y_max=hem_y_max,
+                    keypoints=keypoints,
+                    sleeve_type=sleeve_type
                 )
 
     person_rgb = cv2.cvtColor(clean_person_bgr, cv2.COLOR_BGR2RGB)
@@ -453,30 +488,42 @@ def autonomous_hybrid_fusion(person_bgr, warped_cloth, warped_mask, gan_result_i
     )
 
     # 2. Ortam Temas Gölgesi (Ambient Contact Shadow)
-    shadow_mask = cv2.dilate(mask_binary, np.ones((9, 9), np.uint8), iterations=1)
-    shadow_blur = cv2.GaussianBlur(shadow_mask.astype(np.float32), (15, 15), 0)
-    shadow_blur = np.clip((shadow_blur - cv2.GaussianBlur(mask_binary.astype(np.float32), (7, 7), 0)), 0, 1)
+    # Yalnızca kişinin kendi vücudu/pantolonu üzerine yumuşak temas hissi verir;
+    # arka plan deniz/duvar/fayans üzerine ASLA siyah leke/hale düşürmez:
+    shadow_mask = cv2.dilate(mask_binary, np.ones((7, 7), np.uint8), iterations=1)
+    shadow_blur = cv2.GaussianBlur(shadow_mask.astype(np.float32), (13, 13), 0)
+    shadow_blur = np.clip((shadow_blur - cv2.GaussianBlur(mask_binary.astype(np.float32), (5, 5), 0)), 0, 1)
+
+    if instance_mask is not None:
+        shadow_blur = shadow_blur * (instance_mask > 0).astype(np.float32)
 
     person_rgb_f = person_rgb.astype(np.float32)
     for c in range(3):
-        person_rgb_f[:, :, c] *= (1.0 - shadow_blur * 0.35)
+        person_rgb_f[:, :, c] *= (1.0 - shadow_blur * 0.12)  # Doğal, gerçekçi ince temas gölgesi
     person_rgb = np.clip(person_rgb_f, 0, 255).astype(np.uint8)
 
-    # 3. Yumuşak kenarlı kıyafet maskelemesi
-    alpha = cv2.GaussianBlur(mask_binary.astype(np.float32), (3, 3), sigmaX=0.8)
+    # 3. Fotoğrafik Yumuşak Kenar Füzyonu (Anti-Aliased Edge Feathering)
+    # Keskin karton kenar ve pürüzlü piksel hatlarını yok eden optik yumuşatma:
+    alpha = cv2.GaussianBlur(mask_binary.astype(np.float32), (5, 5), sigmaX=1.2)
     alpha_3d = np.expand_dims(alpha, 2)
 
     # Kıyafeti gövdeye doğal giydir
     blended = (alpha_3d * cloth_rgb.astype(np.float32) + (1.0 - alpha_3d) * person_rgb.astype(np.float32)).clip(0, 255).astype(np.uint8)
 
-    # 4. İsteğe Bağlı GAN Gölge Entegrasyonu
+    # 4. İsteğe Bağlı GAN Gölge & Kıvrım Entegrasyonu (Faz 4A.1: Yalnızca L Parlaklık Kanalı, Sıfır Kroma Sızıntısı!)
     if use_gan_shading and gan_result_img is not None:
         gan_rgb = np.array(gan_result_img.convert("RGB"))
         if gan_rgb.shape[:2] == (h, w):
-            inner_cloth = cv2.erode(mask_binary, np.ones((9, 9), np.uint8), iterations=1)
-            inner_weight = (inner_cloth.astype(np.float32)) * 0.15
-            inner_weight_3d = np.expand_dims(inner_weight, 2)
-            blended = ((1.0 - inner_weight_3d) * blended.astype(np.float32) + inner_weight_3d * gan_rgb.astype(np.float32)).clip(0, 255).astype(np.uint8)
+            inner_cloth = cv2.erode(mask_binary, np.ones((7, 7), np.uint8), iterations=1)
+            inner_weight = cv2.GaussianBlur(inner_cloth.astype(np.float32), (9, 9), 0) * 0.24
+            # Yalnızca CIE LAB L (parlaklık) kanalından düşük frekanslı gölge aktar; (a, b) kroması %100 üründen korunur!
+            blended_lab = cv2.cvtColor(blended, cv2.COLOR_RGB2LAB).astype(np.float32)
+            gan_lab = cv2.cvtColor(gan_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+            l_blend_low = cv2.GaussianBlur(blended_lab[:, :, 0], (15, 15), 0)
+            l_gan_low = cv2.GaussianBlur(gan_lab[:, :, 0], (15, 15), 0)
+            l_delta = np.clip((l_gan_low - l_blend_low) * 0.55, -24.0, 18.0)
+            blended_lab[:, :, 0] = np.clip(blended_lab[:, :, 0] + l_delta * inner_weight, 0, 255)
+            blended = cv2.cvtColor(blended_lab.astype(np.uint8), cv2.COLOR_LAB2RGB)
 
     # 5A. Renk-Arındırmalı Saç Koruması (Color-Decontaminated Hair Alpha Matting):
     # Omuz ve göğse dökülen saç tellerini (parse_clean == 1) korurken, saç telleri arasındaki boşluklardan
@@ -532,7 +579,7 @@ def autonomous_hybrid_fusion(person_bgr, warped_cloth, warped_mask, gan_result_i
                         # Parmak uçları görünmüyorsa yalnızca kalkık/bükülü bilek ucunda küçük el dairesi koru
                         if pw[1] < keypoints[11][1] + sh_w_h * 0.95:
                             cv2.circle(hand_roi, tuple(pw.astype(np.int32)), max(8, int(sh_w_h * 0.10)), 255, -1)
-            hand_occ = ((hand_roi > 0) & (parse_clean == 2) & (mask_binary > 0)).astype(np.uint8) * 255
+            hand_occ = ((hand_roi > 0) & ((parse_clean == 2) | (parse_clean == 5)) & (mask_binary > 0)).astype(np.uint8) * 255
             if np.any(hand_occ > 0):
                 # Kıyafet sınırındaki 1 piksellik eski kıyafet halesini temizlemek için hafif erode + Gaussian yumuşatma
                 hand_occ_clean = cv2.erode(hand_occ, np.ones((3, 3), np.uint8), iterations=1)
@@ -702,20 +749,445 @@ with st.sidebar.expander("⚙️ Manuel İnce Ayarlar (İsteğe Bağlı)", expan
     )
 
 
-# Görsel Yükleme Bölümü
+# ── VÜCUT PROFİLİ & BEDEN SİSTEMİ (SIDEBAR) ─────────────────────────────────
+with st.sidebar:
+    st.markdown("---")
+    st.header("📏 Vücut Profili & Beden")
+    user_gender = st.radio("Cinsiyet", ["Kadın", "Erkek"], horizontal=True)
+    col_hw1, col_hw2 = st.columns(2)
+    with col_hw1:
+        user_height = st.number_input("Boy (cm)", min_value=140, max_value=210, value=168, step=1)
+    with col_hw2:
+        user_weight = st.number_input("Kilo (kg)", min_value=38, max_value=160, value=60, step=1)
+
+    user_body_type = st.selectbox(
+        "Vücut Tipi",
+        ["Normal / Dikdörtgen", "Kum Saati", "Armut (Alt Geniş)", "Elma (Üst Geniş)", "Atletik / Geniş Omuz"],
+    )
+    user_fit_pref = st.selectbox(
+        "Kalıp Tercihi",
+        ["Normal / Regular", "Dar / Slim", "Bol / Oversize"],
+    )
+    with st.expander("📐 İsteğe Bağlı Detaylı Ölçüler (cm)"):
+        opt_chest = st.number_input("Göğüs (cm, 0=Otomatik)", min_value=0, max_value=150, value=0, step=1)
+        opt_waist = st.number_input("Bel (cm, 0=Otomatik)", min_value=0, max_value=140, value=0, step=1)
+        opt_hip = st.number_input("Basen (cm, 0=Otomatik)", min_value=0, max_value=160, value=0, step=1)
+
+user_profile = BodyMeasurements(
+    height_cm=float(user_height),
+    weight_kg=float(user_weight),
+    gender=user_gender,
+    body_type=user_body_type,
+    fit_preference=user_fit_pref,
+    chest_cm=float(opt_chest) if opt_chest > 0 else None,
+    waist_cm=float(opt_waist) if opt_waist > 0 else None,
+    hip_cm=float(opt_hip) if opt_hip > 0 else None,
+)
+
+# ── DENEME MODU SEÇİMİ ───────────────────────────────────────────────────────
+tryon_mode = st.radio(
+    "Deneme Modu Seçin",
+    [
+        "📸 Kendi Fotoğrafım ile Dene",
+        "🧍 Kendi Mankenimi Oluştur & Linkle Dene",
+        "📹 Canlı Kamera ile Dene (Gerçek Zamanlı)",
+    ],
+    horizontal=True,
+)
+
+person_img = None
+cloth_img = None
+detected_garment_cut = "Regular"
+
 col_up1, col_up2 = st.columns(2)
 with col_up1:
-    person_file = st.file_uploader("1. Hedef Kişi Fotoğrafı Yükle", type=["jpg", "jpeg", "png"])
+    if tryon_mode == "📸 Kendi Fotoğrafım ile Dene":
+        person_file = st.file_uploader("1. Hedef Kişi Fotoğrafı Yükle", type=["jpg", "jpeg", "png"])
+        if person_file:
+            person_img = Image.open(person_file).convert("RGB")
+    elif tryon_mode == "🧍 Kendi Mankenimi Oluştur & Linkle Dene":
+        st.markdown("#### 🧍 Kişisel Manken Ayarları")
+        skin_tone = st.selectbox("Ten Tonu", list(SKIN_TONE_TARGETS.keys()))
+        if st.button("✨ Mankenimi Oluştur / Güncelle") or "custom_mannequin_img" not in st.session_state:
+            with st.spinner("Kişisel mankeniniz boy ve ölçülerinize göre şekillendiriliyor..."):
+                m_img, m_meas = generate_custom_mannequin(
+                    user_profile,
+                    skin_tone=skin_tone,
+                    pose_estimator=pose_estimator,
+                    body_parser=body_parser,
+                )
+                if m_img is not None:
+                    st.session_state["custom_mannequin_img"] = m_img
+                    st.session_state["custom_mannequin_meas"] = m_meas
+        person_img = st.session_state.get("custom_mannequin_img")
+        if person_img is None:
+            st.error("Temel manken şablonu bulunamadı (`assets/mannequins/`).")
+        else:
+            m_meas = st.session_state.get("custom_mannequin_meas", {})
+            if m_meas:
+                st.caption(
+                    f"Oluşturulan Manken Ölçüleri → Göğüs: **{m_meas.get('chest')} cm** | "
+                    f"Bel: **{m_meas.get('waist')} cm** | Basen: **{m_meas.get('hip')} cm** | "
+                    f"Omuz: **{m_meas.get('shoulder')} cm**"
+                )
+    else:
+        st.markdown("#### 📹 Canlı Kamera Ayarları")
+        st.caption(
+            "Sağdan bir kıyafet yükleyin veya link çekin; ardından kamerayı açıp karşısına geçin. "
+            "Kamerayı kapattığınızda donanım bağlantısı anında kesilir."
+        )
+        live_mirror = st.checkbox("Ayna Modu (Yatay Çevir)", value=True)
+        run_live_stream = st.checkbox("▶️ Canlı Kamerayı Başlat", value=False)
+
 with col_up2:
-    cloth_file = st.file_uploader("2. Denenecek Kıyafet Görseli Yükle", type=["jpg", "jpeg", "png"])
+    cloth_source = st.radio("2. Kıyafet Kaynağı", ["📁 Görsel Yükle", "🔗 Ürün Linkinden Çek (URL)"], horizontal=True)
+    if cloth_source == "📁 Görsel Yükle":
+        cloth_file = st.file_uploader("Denenecek Kıyafet Görseli Yükle", type=["jpg", "jpeg", "png"])
+        if cloth_file:
+            cloth_img = Image.open(cloth_file).convert("RGB")
+    else:
+        cloth_url = st.text_input(
+            "Ürün Sayfası veya Görsel Linki Yapıştır",
+            placeholder="https://... (ör. ürün sayfası veya doğrudan .jpg/.png linki)",
+        )
+        if st.button("🔍 Linkten Kıyafeti Çek") and cloth_url:
+            with st.spinner("Bağlantıdan ürün görselleri ve kalıp bilgisi çekiliyor..."):
+                res_url = fetch_cloth_from_url(cloth_url)
+                st.session_state["url_fetch_result"] = res_url
+        url_res = st.session_state.get("url_fetch_result")
+        if url_res:
+            if url_res["success"] and url_res["images"]:
+                st.success(f"Ürün çekildi: **{url_res['title'][:60]}** (Tahmini Kalıp: `{url_res['garment_cut']}`)")
+                detected_garment_cut = url_res["garment_cut"]
+                if len(url_res["images"]) > 1:
+                    img_idx = st.selectbox(
+                        "Kullanılacak Ürün Görselini Seçin",
+                        range(len(url_res["images"])),
+                        format_func=lambda i: f"Görsel {i + 1}",
+                    )
+                else:
+                    img_idx = 0
+                cloth_img = url_res["images"][img_idx]
+            else:
+                st.warning(url_res["error"])
 
-if person_file and cloth_file:
-    person_img = Image.open(person_file).convert("RGB")
-    cloth_img = Image.open(cloth_file).convert("RGB")
+    garment_cut = st.selectbox(
+        "Kıyafet Kalıbı (Beden Önerisi İçin)",
+        ["Regular", "Oversize", "Slim", "Crop"],
+        index=["Regular", "Oversize", "Slim", "Crop"].index(detected_garment_cut),
+    )
 
+if tryon_mode == "📹 Canlı Kamera ile Dene (Gerçek Zamanlı)":
+    if cloth_img is None:
+        st.info("👆 Canlı deneme için önce sağ taraftan bir kıyafet görseli yükleyin veya ürün linki çekin.")
+    else:
+        @st.cache_data(show_spinner=False)
+        def _prepare_live_garment(cloth_bytes: bytes, ov_sleeve: str):
+            pil_c = Image.open(__import__("io").BytesIO(cloth_bytes)).convert("RGB")
+            c_bgr = cv2.cvtColor(np.array(pil_c), cv2.COLOR_RGB2BGR)
+            ch, cw = c_bgr.shape[:2]
+            if max(ch, cw) > 640:
+                sc = 640.0 / max(ch, cw)
+                c_bgr = cv2.resize(c_bgr, (int(cw * sc), int(ch * sc)), interpolation=cv2.INTER_AREA)
+            iso_c, msk_c, _ = segment_cloth_auto(c_bgr, pose_estimator=pose_estimator)
+            if ov_sleeve == "auto":
+                attr_c = detect_cloth_attributes(c_bgr, msk_c, pose_estimator=pose_estimator)
+                sl_c = attr_c["sleeve_type"]
+            else:
+                sl_c = ov_sleeve
+            return iso_c, msk_c.astype(np.uint8), sl_c
+
+        class _ThreadedCamera:
+            """Kare gecikmesini sıfırlamak için ayrı thread'de her zaman en son kareyi tutar."""
+            def __init__(self, cap_obj):
+                import threading
+                self.cap = cap_obj
+                self.lock = threading.Lock()
+                self.latest = None
+                self.running = True
+                self.thread = threading.Thread(target=self._loop, daemon=True)
+                self.thread.start()
+
+            def _loop(self):
+                while self.running:
+                    ok, fr = self.cap.read()
+                    if ok and fr is not None:
+                        with self.lock:
+                            self.latest = fr
+
+            def read(self):
+                with self.lock:
+                    return None if self.latest is None else self.latest.copy()
+
+            def stop(self):
+                self.running = False
+                self.thread.join(timeout=1.0)
+                self.cap.release()
+
+        def _render_live_frame(frame_bgr, iso_c, msk_c, sl_c, live_pe, euro_filter, orient_sm, parse_map_cached=None, gan_shading_delta=None):
+            fh, fw = frame_bgr.shape[:2]
+            if max(fh, fw) > 480:
+                sc = 480.0 / max(fh, fw)
+                frame_bgr = cv2.resize(frame_bgr, (int(fw * sc), int(fh * sc)), interpolation=cv2.INTER_AREA)
+            h_f, w_f = frame_bgr.shape[:2]
+
+            kp_res = live_pe.get_keypoints(frame_bgr)
+            if kp_res is None:
+                return frame_bgr, False, 0.0, "FRONT", None, None
+            kps, _ = kp_res
+            kps = euro_filter(kps)
+            kps_z = getattr(live_pe, "last_z", None)
+
+            pm = None
+            if parse_map_cached is not None:
+                pm = parse_map_cached if parse_map_cached.shape[:2] == (h_f, w_f) else cv2.resize(
+                    parse_map_cached, (w_f, h_f), interpolation=cv2.INTER_NEAREST
+                )
+
+            # Faz 4A.3: Ön / Yan / Arka (FRONT / SIDE / BACK) durum makinesi
+            ori_state, yaw_deg, ori_alpha = orient_sm.update(kps, keypoints_z=kps_z, parse_map=pm)
+            if ori_state == "BACK" or ori_alpha <= 0.02:
+                return frame_bgr, True, yaw_deg, ori_state, None, None
+
+            cut_len_map = {"Crop": 0.86, "Slim": 0.97, "Regular": 1.00, "Oversize": 1.08}
+            live_len_scale = cut_len_map.get(garment_cut, 1.0)
+
+            wc, wm = warp_clothes(
+                frame_bgr, iso_c, msk_c, kps,
+                widen_ratio=widen_ratio, sleeve_type=sl_c,
+                parse_map=pm, person_instance_mask=None,
+                length_scale=live_len_scale,
+                fast_live=True, keypoints_z=kps_z,
+            )
+            if wc is None or wm is None or not np.any(wm > 0):
+                return frame_bgr, True, yaw_deg, ori_state, None, None
+
+            frame_work = frame_bgr.copy()
+            wm_bin = (wm > 80).astype(np.float32)
+
+            # 1. Eski kıyafet kapatma (Faz 1 #3): Yeni kıyafet dışında kalan eski üst giysi artıkları
+            if pm is not None:
+                y_sh = float((kps[11][1] + kps[12][1]) * 0.5)
+                y_hip = float((kps[23][1] + kps[24][1]) * 0.5)
+                old_exposed = ((pm == 4) & (wm <= 80)).astype(np.uint8) * 255
+                hip_cut = min(h_f, int(y_hip + max(10.0, (y_hip - y_sh) * 0.08)))
+                old_exposed[hip_cut:, :] = 0
+                if np.any(old_exposed > 0):
+                    small_h, small_w = max(64, h_f // 2), max(64, w_f // 2)
+                    fr_s = cv2.resize(frame_work, (small_w, small_h), interpolation=cv2.INTER_AREA)
+                    ex_s = cv2.resize(old_exposed, (small_w, small_h), interpolation=cv2.INTER_NEAREST)
+                    ex_s = cv2.dilate(ex_s, np.ones((3, 3), np.uint8), iterations=1)
+                    inp_s = cv2.inpaint(fr_s, ex_s, 3, cv2.INPAINT_TELEA)
+                    inp_full = cv2.resize(inp_s, (w_f, h_f), interpolation=cv2.INTER_LINEAR)
+                    ex_m = (old_exposed > 0)
+                    frame_work[ex_m] = inp_full[ex_m]
+
+            # 2. Faz 4A.1: YALNIZCA Parlaklık (L) Işık Uyumu — Ten/Yüz Hariç, Sıfır Pembe Kroma Sızıntısı!
+            wc_lab = cv2.cvtColor(wc, cv2.COLOR_BGR2LAB).astype(np.float32)
+            frame_f = frame_work.astype(np.float32)
+            m_bool = wm_bin > 0.5
+            if np.any(m_bool):
+                gray_env = cv2.cvtColor(frame_work, cv2.COLOR_BGR2GRAY).astype(np.float32)
+                # Ten (2), yüz (3) ve saç (1) piksellerini ışık referansından HARİÇ TUT
+                if pm is not None:
+                    non_skin = (pm == 0) | (pm == 4)
+                    env_luma = float(np.median(gray_env[non_skin])) if np.sum(non_skin) > 100 else float(np.median(gray_env))
+                else:
+                    env_luma = float(np.median(gray_env))
+                cloth_l = float(np.mean(wc_lab[:, :, 0][m_bool]))
+                if cloth_l > 20.0:
+                    l_gain = float(np.clip(0.84 + 0.16 * (env_luma / cloth_l), 0.75, 1.08))
+                    wc_lab[:, :, 0] = np.clip(wc_lab[:, :, 0] * l_gain, 0.0, 244.0)
+
+                # Düşük frekanslı vücut parlaklık gölgesini YALNIZCA L kanalına uygula
+                body_low = cv2.GaussianBlur(gray_env, (25, 25), 0)
+                b_med = max(20.0, float(np.median(body_low[m_bool])))
+                shade_l = np.clip(0.88 + 0.12 * (body_low / b_med), 0.80, 1.08)
+                wc_lab[:, :, 0] = np.clip(wc_lab[:, :, 0] * shade_l, 0.0, 245.0)
+
+                # Asenkron V4-EMA GAN gölge haritası (YALNIZCA 1-kanallı L parlaklık farkı!)
+                if gan_shading_delta is not None and gan_shading_delta.shape[:2] == (h_f, w_f):
+                    wc_lab[:, :, 0] = np.clip(wc_lab[:, :, 0] + gan_shading_delta * 0.22, 0.0, 246.0)
+
+            wc_f = cv2.cvtColor(wc_lab.astype(np.uint8), cv2.COLOR_LAB2BGR).astype(np.float32)
+
+            # 3. Yumuşak temas gölgesi ve anti-aliased kenar (Faz 1 #2)
+            dil = cv2.dilate(wm_bin, np.ones((9, 9), np.uint8), iterations=1)
+            shadow = np.clip(cv2.GaussianBlur(dil, (11, 11), 2.5) - cv2.GaussianBlur(wm_bin, (7, 7), 1.5), 0.0, 1.0)
+            frame_f = frame_f * (1.0 - shadow[:, :, None] * 0.13)
+
+            alpha = cv2.GaussianBlur(wm_bin, (9, 9), 1.8)
+
+            # 4. Katman Sırası & Oklüzyon (Faz 1 #4 & #5): Yüz, saç ve eller her zaman kıyafetin ÜSTÜNDE (ham kareden!)
+            if pm is not None:
+                face_hair = ((pm == 3) | (pm == 1)).astype(np.uint8) * 255
+                face_hair = cv2.dilate(face_hair, np.ones((5, 5), np.uint8), iterations=1)
+                fh_a = cv2.GaussianBlur(face_hair.astype(np.float32) / 255.0, (5, 5), 1.0)
+                alpha = alpha * (1.0 - fh_a)
+
+                hand_zone = np.zeros((h_f, w_f), dtype=np.uint8)
+                sh_w_h = max(25.0, float(np.linalg.norm(kps[12, :2] - kps[11, :2])))
+                hand_rad = max(14, int(sh_w_h * 0.24))
+                for h_idx in [15, 16, 17, 18, 19, 20, 21, 22]:
+                    if len(kps) > h_idx and kps[h_idx, 2] > 0.25:
+                        cv2.circle(hand_zone, (int(kps[h_idx, 0]), int(kps[h_idx, 1])), hand_rad, 255, -1)
+                hands_fg = ((pm == 2) & (hand_zone > 0)).astype(np.uint8) * 255
+                if np.any(hands_fg > 0):
+                    hands_a = cv2.GaussianBlur(hands_fg.astype(np.float32) / 255.0, (5, 5), 1.0)
+                    alpha = alpha * (1.0 - hands_a)
+
+            # 5. Kadraj altı yumuşak solma + yön durum makinesi (SIDE/BACK) alfası
+            if np.any(wm[-4:, :] > 80) and h_f > 24:
+                fade_h = min(18, h_f // 10)
+                alpha[-fade_h:, :] *= np.linspace(1.0, 0.0, fade_h, dtype=np.float32)[:, None]
+            alpha = alpha * float(ori_alpha)
+
+            alpha_3d = alpha[:, :, None]
+            out_bgr = (alpha_3d * wc_f + (1.0 - alpha_3d) * frame_f).clip(0, 255).astype(np.uint8)
+            return out_bgr, True, yaw_deg, ori_state, wm, (frame_bgr, wc, wm, kps)
+
+        buf = __import__("io").BytesIO()
+        cloth_img.convert("RGB").save(buf, format="PNG")
+        iso_live, msk_live, sl_live = _prepare_live_garment(buf.getvalue(), override_sleeve)
+
+        class _AsyncParseAndGANWorker:
+            """BodyParser + CUDA V4-EMA GAN gölge haritasını arka plan thread'inde asenkron üretir (0 ms ana döngü beklemesi)."""
+            def __init__(self, bp_obj, gen_obj, pe_obj, sl_type):
+                import threading
+                self.bp = bp_obj
+                self.gen = gen_obj
+                self.pe = pe_obj
+                self.sl_type = sl_type
+                self.lock = threading.Lock()
+                self.pending = None
+                self.latest_pm = None
+                self.latest_gan_delta = None
+                self.running = True
+                self.thread = threading.Thread(target=self._loop, daemon=True)
+                self.thread.start()
+
+            def submit(self, job):
+                with self.lock:
+                    self.pending = job
+
+            def get_results(self):
+                with self.lock:
+                    return self.latest_pm, self.latest_gan_delta
+
+            def _loop(self):
+                import time as _t
+                step = 0
+                while self.running:
+                    with self.lock:
+                        job = self.pending
+                        self.pending = None
+                    if job is None:
+                        _t.sleep(0.015)
+                        continue
+                    fr_bgr, wc_bgr, wm_u8, kps_arr = job
+                    h_j, w_j = fr_bgr.shape[:2]
+                    # 1. BodyParser (240px hızlı parse)
+                    if self.bp is not None and self.bp.available:
+                        try:
+                            sm_h, sm_w = 240, max(32, int(240 * w_j / max(h_j, 1)))
+                            pm_res = self.bp.parse(cv2.resize(fr_bgr, (sm_w, sm_h)))
+                            with self.lock:
+                                self.latest_pm = pm_res
+                        except Exception:
+                            pass
+                    # 2. CUDA V4/V3 GAN düşük frekanslı gölge farkı (GPU varsa 2 adımda 1)
+                    if self.gen is not None and DEVICE == "cuda" and (step % 2 == 0) and np.any(wm_u8 > 80):
+                        try:
+                            gan_w, gan_h = (384, 512) if getattr(self.gen, "is_v3", False) else (256, 256)
+                            pose_j = make_pose_map(fr_bgr, self.pe, keypoints=kps_arr)
+                            agn_j = make_agnostic(fr_bgr, self.pe, cloth_region_mask=wm_u8, sleeve_type=self.sl_type, keypoints=kps_arr)
+                            a_t = norm_transform(Image.fromarray(cv2.cvtColor(cv2.resize(agn_j, (gan_w, gan_h)), cv2.COLOR_BGR2RGB))).unsqueeze(0).to(DEVICE)
+                            c_t = norm_transform(Image.fromarray(cv2.cvtColor(cv2.resize(wc_bgr, (gan_w, gan_h)), cv2.COLOR_BGR2RGB))).unsqueeze(0).to(DEVICE)
+                            p_t = norm_transform(Image.fromarray(cv2.cvtColor(cv2.resize(pose_j, (gan_w, gan_h)), cv2.COLOR_BGR2RGB))).unsqueeze(0).to(DEVICE)
+                            m_t = torch.from_numpy(cv2.resize(wm_u8, (gan_w, gan_h), interpolation=cv2.INTER_NEAREST)).float().unsqueeze(0).unsqueeze(0).to(DEVICE) / 255.0
+                            with torch.no_grad():
+                                out_t = self.gen(a_t, c_t, m_t, p_t)
+                            gan_bgr = cv2.cvtColor(np.array(tensor_to_image(out_t).convert("RGB")), cv2.COLOR_RGB2BGR)
+                            gan_bgr = cv2.resize(gan_bgr, (w_j, h_j), interpolation=cv2.INTER_LINEAR)
+                            # Faz 4A.1: Yalnızca 1-kanallı parlaklık (L) farkı (kroma/pembe sızıntısı sıfır!)
+                            gan_l = cv2.cvtColor(gan_bgr, cv2.COLOR_BGR2LAB)[:, :, 0].astype(np.float32)
+                            wc_l = cv2.cvtColor(wc_bgr, cv2.COLOR_BGR2LAB)[:, :, 0].astype(np.float32)
+                            delta_l = np.clip(cv2.GaussianBlur(gan_l, (15, 15), 0) - cv2.GaussianBlur(wc_l, (15, 15), 0), -26.0, 20.0)
+                            with self.lock:
+                                self.latest_gan_delta = delta_l
+                        except Exception:
+                            pass
+                    step += 1
+
+            def stop(self):
+                self.running = False
+                self.thread.join(timeout=1.0)
+
+        c_lprev1, c_lprev2 = st.columns([1, 2])
+        with c_lprev1:
+            st.image(cloth_img, caption=f"Canlı Denenecek Kıyafet ({sl_live})", width=260)
+        with c_lprev2:
+            if run_live_stream:
+                import time as _time
+                live_pe = load_live_pose_estimator()
+                euro_filter = OneEuroFilter(min_cutoff=1.4, beta=0.015)
+                orient_sm = OrientationStateMachine(hysteresis_frames=2, ramp_step=0.28)
+                frame_slot = st.empty()
+                fps_slot = st.empty()
+                cap = cv2.VideoCapture(0, cv2.CAP_DSHOW) if os.name == "nt" else cv2.VideoCapture(0)
+                if not cap.isOpened():
+                    cap = cv2.VideoCapture(0)
+                if not cap.isOpened():
+                    st.error("Varsayılan kamera açılamadı. Başka bir uygulama kamerayı kullanıyor olabilir veya kamera izni kapalıdır.")
+                else:
+                    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+                    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+                    cam_reader = _ThreadedCamera(cap)
+                    async_worker = _AsyncParseAndGANWorker(body_parser, generator, live_pe, sl_live)
+                    prev_out = None
+                    try:
+                        while run_live_stream:
+                            frame = cam_reader.read()
+                            if frame is None:
+                                _time.sleep(0.01)
+                                continue
+                            t_start = _time.time()
+                            if live_mirror:
+                                frame = cv2.flip(frame, 1)
+                            cached_pm, cached_gan_delta = async_worker.get_results()
+                            out_f, has_pose, yaw_deg, ori_state, wm_live, worker_payload = _render_live_frame(
+                                frame, iso_live, msk_live, sl_live, live_pe, euro_filter, orient_sm,
+                                parse_map_cached=cached_pm, gan_shading_delta=cached_gan_delta,
+                            )
+                            if worker_payload is not None:
+                                async_worker.submit(worker_payload)
+                            # Faz 4A.2: Zamansal stabilizer YALNIZCA kıyafet ROI'sine uygulanır (arka plan/yüz/el %100 keskin ham kare!)
+                            if prev_out is not None and prev_out.shape == out_f.shape and wm_live is not None and ori_state != "BACK":
+                                diff_f = np.mean(np.abs(out_f.astype(np.float32) - prev_out.astype(np.float32)), axis=2)
+                                roi_m = (wm_live > 80).astype(np.float32)
+                                stable_m = (roi_m * np.clip(1.0 - diff_f / 14.0, 0.0, 1.0) * 0.20)[:, :, None]
+                                out_f = (out_f.astype(np.float32) * (1.0 - stable_m) + prev_out.astype(np.float32) * stable_m).clip(0, 255).astype(np.uint8)
+                            prev_out = out_f
+                            fps = 1.0 / max(_time.time() - t_start, 1e-4)
+                            frame_slot.image(cv2.cvtColor(out_f, cv2.COLOR_BGR2RGB), channels="RGB", width="stretch")
+                            if ori_state == "BACK":
+                                state_tag = " | 🔄 Arkaya dönük – kıyafet gizlendi"
+                            elif ori_state == "SIDE" and yaw_deg > 65.0:
+                                state_tag = " | 🔄 Ön tarafa dönün"
+                            else:
+                                state_tag = f" | Yön: {ori_state}"
+                            gan_tag = " | GPU-GAN(L) ✅" if (cached_gan_delta is not None) else ""
+                            fps_slot.caption(f"⚡ Canlı FPS: {fps:.1f} | Kol: {sl_live} | Açı: {yaw_deg:.0f}°{state_tag}{gan_tag}")
+                    finally:
+                        async_worker.stop()
+                        cam_reader.stop()
+            else:
+                st.info("Kamerayı açıp kıyafeti canlı görmek için **`▶️ Canlı Kamerayı Başlat`** kutusunu işaretleyin.")
+
+elif person_img is not None and cloth_img is not None:
     c_prev1, c_prev2 = st.columns(2)
     with c_prev1:
-        st.subheader("👤 Hedef Kişi")
+        st.subheader("👤 Hedef Kişi / Manken")
         st.image(person_img, width="stretch")
     with c_prev2:
         st.subheader("👕 Denenecek Kıyafet")
@@ -777,8 +1249,17 @@ if person_file and cloth_file:
                         parse_map,
                         person_keypoints,
                         person_bgr.shape,
-                        person_instance_mask=person_instance_mask
+                        person_instance_mask=person_instance_mask,
+                        person_bgr=person_bgr
                     )
+
+                final_rec = recommend_size(user_profile, garment_cut=garment_cut, keypoints=person_keypoints)
+                eff_widen, eff_len = compute_fit_warp_params(
+                    final_rec.recommended_size,
+                    final_rec.recommended_size,
+                    garment_cut=garment_cut,
+                    base_widen_ratio=widen_ratio,
+                )
 
                 try:
                     wc, wm = warp_clothes(
@@ -786,16 +1267,18 @@ if person_file and cloth_file:
                         segmented_cloth,
                         cloth_mask.astype(np.uint8),
                         person_keypoints,
-                        widen_ratio=widen_ratio,
+                        widen_ratio=eff_widen,
                         sleeve_type=sleeve_decision,
                         parse_map=parse_map,
-                        person_instance_mask=person_instance_mask
+                        person_instance_mask=person_instance_mask,
+                        length_scale=eff_len,
                     )
                     if wc is not None and wm is not None:
                         warped_cloth, warped_mask = wc, wm
                 except Exception as e:
                     st.warning(f"Warp uyarısı: {e}")
             else:
+                final_rec = recommend_size(user_profile, garment_cut=garment_cut)
                 st.warning("⚠️ Fotoğrafta net bir insan pozu tespit edilemedi. Lütfen kişinin daha belirgin olduğu bir fotoğraf yükleyin.")
 
             # 4. Pose ve Agnostic Haritası (HD Fotoğraf Kalitesinde)
@@ -829,10 +1312,11 @@ if person_file and cloth_file:
                     else:
                         ry1, ry2, rx1, rx2 = 0, hp_full, 0, wp_full
 
-                    agnostic_256 = cv2.resize(agnostic_bgr[ry1:ry2, rx1:rx2], (256, 256))
-                    cloth_256 = cv2.resize(warped_cloth[ry1:ry2, rx1:rx2], (256, 256))
-                    pose_256 = cv2.resize(pose_bgr[ry1:ry2, rx1:rx2], (256, 256))
-                    mask_256 = cv2.resize(warped_mask[ry1:ry2, rx1:rx2], (256, 256), interpolation=cv2.INTER_NEAREST)
+                    gan_w, gan_h = (384, 512) if getattr(generator, "is_v3", False) else (256, 256)
+                    agnostic_256 = cv2.resize(agnostic_bgr[ry1:ry2, rx1:rx2], (gan_w, gan_h))
+                    cloth_256 = cv2.resize(warped_cloth[ry1:ry2, rx1:rx2], (gan_w, gan_h))
+                    pose_256 = cv2.resize(pose_bgr[ry1:ry2, rx1:rx2], (gan_w, gan_h))
+                    mask_256 = cv2.resize(warped_mask[ry1:ry2, rx1:rx2], (gan_w, gan_h), interpolation=cv2.INTER_NEAREST)
 
                     agnostic_t = norm_transform(Image.fromarray(cv2.cvtColor(agnostic_256, cv2.COLOR_BGR2RGB))).unsqueeze(0).to(DEVICE)
                     cloth_t = norm_transform(Image.fromarray(cv2.cvtColor(cloth_256, cv2.COLOR_BGR2RGB))).unsqueeze(0).to(DEVICE)
@@ -860,6 +1344,7 @@ if person_file and cloth_file:
                 )
 
             # 7. Otonom Hibrit Füzyon (NİHAİ HD NET GÖRSEL)
+            use_v3_shading = bool(generator is not None and getattr(generator, "is_v3", False))
             final_result = autonomous_hybrid_fusion(
                 dress_person_bgr,
                 warped_cloth,
@@ -867,6 +1352,7 @@ if person_file and cloth_file:
                 gan_result_img=gan_result_img,
                 sleeve_type=sleeve_decision,
                 keypoints=person_keypoints,
+                use_gan_shading=use_v3_shading,
                 parse_map=parse_map,
                 person_instance_mask=person_instance_mask
             )
@@ -891,6 +1377,37 @@ if person_file and cloth_file:
             with m4:
                 engine_status = "GAN Işık/Gölge + Warped Doku" if generator is not None else "Akıllı Warped Doku"
                 st.metric("Sentez Motoru", "✨ Hibrit Füzyon", help=engine_status)
+
+            # ── AKILLI BEDEN ÖNERİSİ & BÖLGESEL UYUM ANALİZİ ─────────────
+            st.markdown("---")
+            st.subheader("📏 Beden Önerisi ve Uyum Analizi")
+            rec_msg = f"Bu ürün için **{final_rec.recommended_size} beden** alabilirsiniz"
+            if final_rec.alternative_size:
+                rec_msg += f" (daha farklı bir duruş için alternatif: **{final_rec.alternative_size}**)."
+            else:
+                rec_msg += "."
+            st.success(f"✅ {rec_msg} — Genel Uyum Güveni: **%{int(final_rec.confidence * 100)}**")
+
+            b_col1, b_col2 = st.columns([1, 2])
+            with b_col1:
+                st.metric(
+                    "Önerilen Beden",
+                    f"{final_rec.recommended_size}" + (f" / {final_rec.alternative_size}" if final_rec.alternative_size else ""),
+                    delta=f"%{int(final_rec.confidence * 100)} Vücut Uyumu",
+                )
+                meas_d = final_rec.estimated_measurements
+                st.caption(
+                    f"**Tahmini Ölçüleriniz:** Göğüs {meas_d['chest']} cm • "
+                    f"Bel {meas_d['waist']} cm • Basen {meas_d['hip']} cm • "
+                    f"Omuz {meas_d['shoulder']} cm (BMI: {meas_d['bmi']})"
+                )
+            with b_col2:
+                r_cols = st.columns(4)
+                for idx_r, (reg_name, (r_score, r_txt)) in enumerate(final_rec.region_fits.items()):
+                    with r_cols[idx_r]:
+                        st.metric(reg_name, f"%{r_score}", r_txt)
+                for n_txt in final_rec.notes:
+                    st.write(f"• {n_txt}")
 
             # ── NİHAİ SONUÇ VE SEÇENEKLER ─────────────────────────────────
             st.markdown("---")

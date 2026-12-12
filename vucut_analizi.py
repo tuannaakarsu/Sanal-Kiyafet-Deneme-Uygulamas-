@@ -546,38 +546,68 @@ class PersonInstanceSegmenter:
             return None
 
 
-def refine_person_instance(raw_parse: np.ndarray, keypoints, img_shape, person_instance_mask=None):
+def refine_person_instance(raw_parse: np.ndarray, keypoints, img_shape, person_instance_mask=None, person_bgr=None):
     """
     1. Person Instance Segmentation:
     Hedef kişinin gövde iskeletini kapsayan bağlantılı bileşeni izole eder.
     Arka plandaki mobilyaları, askıdaki kıyafetleri veya diğer insanları sıfırlar.
+    Ayrıca doygun/parlak renkli kıyafetlerin (ör. kırmızı/pembe tişört) BodyParser tarafından
+    yanlışlıkla ten (2) veya saç (1) olarak etiketlenmesini engeller ve düzeltir.
     """
     hp, wp = img_shape[:2]
     if person_instance_mask is not None and person_instance_mask.shape[:2] == (hp, wp):
         instance_mask = (person_instance_mask > 127).astype(np.uint8)
         parse_clean = np.where(instance_mask > 0, raw_parse, 0).astype(np.uint8) if raw_parse is not None else None
-        return instance_mask, parse_clean
-
-    if raw_parse is None:
-        return np.ones((hp, wp), dtype=np.uint8), None
-
-    body_bin = (raw_parse > 0).astype(np.uint8)
-    num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(body_bin, connectivity=8)
-    if num_labels <= 1:
-        return np.ones((hp, wp), dtype=np.uint8), raw_parse
-
-    # Gövde merkezini bul
-    if keypoints is not None and len(keypoints) >= 25:
-        torso_x = int(np.clip((keypoints[11][0] + keypoints[12][0]) / 2.0, 0, wp - 1))
-        torso_y = int(np.clip((keypoints[11][1] + keypoints[12][1] + keypoints[23][1] + keypoints[24][1]) / 4.0, 0, hp - 1))
-        target_label = labels[torso_y, torso_x]
-        if target_label == 0:
-            target_label = 1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])
+    elif raw_parse is None:
+        instance_mask = np.ones((hp, wp), dtype=np.uint8)
+        parse_clean = None
     else:
-        target_label = 1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])
+        body_bin = (raw_parse > 0).astype(np.uint8)
+        num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(body_bin, connectivity=8)
+        if num_labels <= 1:
+            instance_mask = np.ones((hp, wp), dtype=np.uint8)
+            parse_clean = raw_parse.copy()
+        else:
+            # Gövde merkezini bul
+            if keypoints is not None and len(keypoints) >= 25:
+                torso_x = int(np.clip((keypoints[11][0] + keypoints[12][0]) / 2.0, 0, wp - 1))
+                torso_y = int(np.clip((keypoints[11][1] + keypoints[12][1] + keypoints[23][1] + keypoints[24][1]) / 4.0, 0, hp - 1))
+                target_label = labels[torso_y, torso_x]
+                if target_label == 0:
+                    target_label = 1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])
+            else:
+                target_label = 1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])
 
-    instance_mask = (labels == target_label).astype(np.uint8)
-    parse_clean = np.where(instance_mask > 0, raw_parse, 0).astype(np.uint8)
+            instance_mask = (labels == target_label).astype(np.uint8)
+            parse_clean = np.where(instance_mask > 0, raw_parse, 0).astype(np.uint8)
+
+    # Doygun / Kırmızı Kıyafetlerin Ten (2) veya Saç (1) olarak Yanlış Sınıflandırılmasını Düzelt:
+    if person_bgr is not None and parse_clean is not None and keypoints is not None and len(keypoints) >= 11:
+        if keypoints[9][2] > 0.2 and keypoints[10][2] > 0.2:
+            mouth_y = float((keypoints[9][1] + keypoints[10][1]) / 2.0)
+        elif keypoints[0][2] > 0.2:
+            mouth_y = float(keypoints[0][1] + 15.0)
+        else:
+            mouth_y = float(hp * 0.25)
+
+        r = person_bgr[:, :, 2].astype(np.float32)
+        g = person_bgr[:, :, 1].astype(np.float32)
+        b = person_bgr[:, :, 0].astype(np.float32)
+        is_sat_cloth = (r > 60) & (r > g * 1.20) & (r > b * 1.20) & (g < 140)
+
+        y_coords = np.arange(hp)[:, None]
+        safe_body_cloth = is_sat_cloth & (y_coords > (mouth_y + 12)) & (instance_mask > 0)
+
+        # Ön kol veya bilek eklemlerine zarar vermemek için bilek etrafını koru:
+        if len(keypoints) >= 17:
+            sh_w_loc = max(20, int(np.linalg.norm(keypoints[12][:2] - keypoints[11][:2]))) if len(keypoints) >= 13 else 40
+            for wr_i in [15, 16]:
+                if keypoints[wr_i][2] > 0.2:
+                    wx, wy = int(keypoints[wr_i][0]), int(keypoints[wr_i][1])
+                    cv2.circle(safe_body_cloth.view(np.uint8), (wx, wy), int(sh_w_loc * 0.35), 0, -1)
+
+        parse_clean[safe_body_cloth] = LBL_CLOTH
+
     return instance_mask, parse_clean
 
 
@@ -703,13 +733,15 @@ def create_occlusion_mask(parse_map: np.ndarray, instance_mask: np.ndarray, keyp
     return occlusion
 
 
-def restore_neck_skin(person_bgr: np.ndarray, exposed_old_mask: np.ndarray, parse_map: np.ndarray, y_shoulder: float, instance_mask: np.ndarray = None, hem_y_max: int = None):
+def restore_neck_skin(person_bgr: np.ndarray, exposed_old_mask: np.ndarray, parse_map: np.ndarray, y_shoulder: float, instance_mask: np.ndarray = None, hem_y_max: int = None, keypoints=None, sleeve_type: str = "short"):
     """
-    3. Garment-Agnostic Mask Refinement (Akıllı Yaka & Ten Rekonstrüksiyonu):
+    3. Garment-Agnostic Mask Refinement (Akıllı Yaka, Ten ve Kol Rekonstrüksiyonu):
     - Eski kıyafet silinirken boyun çukurunda kalan boşlukları yüz/boyun ten tonu degrade gradyanı ile doğal tamamlar.
+    - Kolsuz / Askılı / Halter kıyafetlerde: Eski tişört/kazak kollarının açtığı boşluklarda (omuz başları ve üst kollar)
+      gerçek alın ten renginden fotogerçekçi çıplak ten rekonstrüksiyonu yapar.
     - Alt beden bariyeri: Etek ucu (hem_y_max) altındaki hiçbir piksel (pantolon/eşofman) inpaint edilmez.
     - Arka plan koruma bariyeri: İnterpolasyon yalnızca kişi silüeti içinde kalır, arka plana taşmaz.
-    - Sınır dikişi dikiş kaynağı: Bütün boynu silip bulanıklaştırmak yerine yalnızca 2-3 piksellik kenar dikişini telea ile harmanlar.
+    - Sınır dikişi dikiş kaynağı: Yalnızca 2 piksellik kenar dikişini telea ile harmanlar.
     """
     if exposed_old_mask is None or not np.any(exposed_old_mask > 0):
         return person_bgr
@@ -732,68 +764,105 @@ def restore_neck_skin(person_bgr: np.ndarray, exposed_old_mask: np.ndarray, pars
     if not np.any(valid_mask):
         return person_bgr
 
-    # 3. Boyun / Omuz Ten Rengi Örnekleme (Gözlük ve gölge piksellerinden etkilenmemek için aydınlık ten piksellerini seç)
+    # 3. Yüz ve Ten Rengi Örnekleme:
     skin_bgr = np.array([150, 170, 200], dtype=np.float32)
     chin_color = None
+
+    # Öncelikle gerçek ten piksellerinden (LBL_SKIN) parlaklık ve gölge filtresiyle saf ten rengi örnekle:
     if parse_map is not None:
-        y_grid_all = np.arange(hp)[:, None]
-        neck_skin_mask = (parse_map == LBL_SKIN) & (y_grid_all < (y_shoulder + 35))
-        if np.sum(neck_skin_mask) > 30:
-            ns_pixels = person_bgr[neck_skin_mask]
-            luma = 0.114 * ns_pixels[:, 0] + 0.587 * ns_pixels[:, 1] + 0.299 * ns_pixels[:, 2]
-            p40, p90 = np.percentile(luma, [40, 90])
-            bright_ns = ns_pixels[(luma >= p40) & (luma <= p90)]
-            if len(bright_ns) > 10:
-                chin_color = np.median(bright_ns, axis=0).astype(np.float32)
+        skin_mask = (parse_map == LBL_SKIN)
+        if np.sum(skin_mask) > 100:
+            skin_pixels = person_bgr[skin_mask]
+            luma = 0.114 * skin_pixels[:, 0] + 0.587 * skin_pixels[:, 1] + 0.299 * skin_pixels[:, 2]
+            p40, p85 = np.percentile(luma, [40, 85])
+            bright_skin = skin_pixels[(luma >= p40) & (luma <= p85)]
+            if len(bright_skin) > 50:
+                skin_bgr = np.median(bright_skin, axis=0).astype(np.float32)
+                chin_color = skin_bgr.copy()
 
-        if chin_color is None:
-            face_pts = np.where(parse_map == LBL_FACE)
-            if len(face_pts[0]) > 50:
-                face_pixels = person_bgr[face_pts]
-                luma_f = 0.114 * face_pixels[:, 0] + 0.587 * face_pixels[:, 1] + 0.299 * face_pixels[:, 2]
-                p50, p90 = np.percentile(luma_f, [50, 90])
-                bright_f = face_pixels[(luma_f >= p50) & (luma_f <= p90)]
-                if len(bright_f) > 10:
-                    chin_color = np.median(bright_f, axis=0).astype(np.float32)
-                else:
-                    chin_color = np.median(face_pixels, axis=0).astype(np.float32)
+    # İkincil kontrol: Alın bölgesinden örnekle (kahkül/saç kontrolüyle):
+    if chin_color is None and keypoints is not None and len(keypoints) >= 5 and keypoints[0][2] > 0.25:
+        nx, ny = int(keypoints[0][0]), int(keypoints[0][1])
+        ey = int(min(keypoints[1][1], keypoints[4][1])) if (keypoints[1][2] > 0.2 and keypoints[4][2] > 0.2) else (ny - 15)
+        fy = max(0, ey - 12)
+        fh_patch = person_bgr[max(0, fy - 8):min(hp, fy + 8), max(0, nx - 8):min(wp, nx + 8)]
+        if fh_patch.size > 20:
+            skin_bgr = np.median(fh_patch.reshape(-1, 3), axis=0).astype(np.float32)
+            chin_color = skin_bgr.copy()
+
+    if chin_color is None and parse_map is not None:
+        face_pts = np.where(parse_map == LBL_FACE)
+        if len(face_pts[0]) > 50:
+            face_pixels = person_bgr[face_pts]
+            chin_color = np.median(face_pixels, axis=0).astype(np.float32)
     if chin_color is None:
-        chin_color = skin_bgr
+        chin_color = skin_bgr.copy()
 
-    # 4. Merkez Yaka Çukuru ve Omuz Askıları / Yan Kenar Temizliği
+    # 4. Kolsuz / Askılı / Halter Kıyafetlerde Vücut & Üst Kol Ten Rekonstrüksiyon Bölgesi:
+    body_skin_zone = np.zeros((hp, wp), dtype=bool)
+    if keypoints is not None and len(keypoints) >= 15:
+        sh_w_body = float(np.linalg.norm(keypoints[12][:2] - keypoints[11][:2]))
+        p_sh_l = tuple(np.array(keypoints[11][:2], dtype=np.int32))
+        p_sh_r = tuple(np.array(keypoints[12][:2], dtype=np.int32))
+
+        # Omuz başları ve köprücük kemiği bandı
+        cv2.circle(body_skin_zone.view(np.uint8), p_sh_l, int(sh_w_body * 0.32), 1, -1)
+        cv2.circle(body_skin_zone.view(np.uint8), p_sh_r, int(sh_w_body * 0.32), 1, -1)
+        cv2.line(body_skin_zone.view(np.uint8), p_sh_l, p_sh_r, 1, thickness=int(sh_w_body * 0.35))
+
+        # Omuzdan dirseğe üst kol silindirleri
+        for sh_idx, el_idx in [(11, 13), (12, 14)]:
+            if keypoints[el_idx][2] > 0.15:
+                p1 = tuple(np.array(keypoints[sh_idx][:2], dtype=np.int32))
+                p2 = tuple(np.array(keypoints[el_idx][:2], dtype=np.int32))
+                cv2.line(body_skin_zone.view(np.uint8), p1, p2, 1, thickness=int(sh_w_body * 0.38))
+
     y_grid = np.arange(hp)[:, None]
     x_grid = np.arange(wp)[None, :]
-    # Merkez boyun çukuru (yalnızca boyun ortası)
     neck_cx = wp * 0.5
     if parse_map is not None:
         f_xs = np.where(parse_map == LBL_FACE)[1]
         if len(f_xs) > 20:
             neck_cx = float(np.median(f_xs))
-    central_neck = (np.abs(x_grid - neck_cx) < (wp * 0.11)) & (y_grid >= (y_shoulder - 22)) & (y_grid < (y_shoulder + 25))
-    neck_zone = valid_mask & central_neck
+    sh_w_n = float(np.linalg.norm(keypoints[12][:2] - keypoints[11][:2])) if (keypoints is not None and len(keypoints) >= 13) else (wp * 0.28)
+    central_neck = (
+        (np.abs(x_grid - neck_cx) < max(wp * 0.14, sh_w_n * 0.34)) &
+        (y_grid >= (y_shoulder - max(24.0, sh_w_n * 0.36))) &
+        (y_grid < (y_shoulder + max(28.0, sh_w_n * 0.30)))
+    )
+    # Açık fermuar / derin V-yaka göğüs açıklığı (yaka altından göğüs ortasına kadar)
+    chest_v_zone = (
+        (np.abs(x_grid - neck_cx) < max(18.0, sh_w_n * 0.24)) &
+        (y_grid >= (y_shoulder + max(28.0, sh_w_n * 0.28))) &
+        (y_grid < (y_shoulder + max(55.0, sh_w_n * 0.68)))
+    )
+    upper_shoulder_zone = body_skin_zone & (y_grid < (y_shoulder + sh_w_n * 0.14))
 
-    if np.any(neck_zone):
-        neck_ys = np.where(neck_zone)[0]
-        y_min_nz, y_max_nz = neck_ys.min(), neck_ys.max()
-        h_nz = max(y_max_nz - y_min_nz, 1)
+    # Kolsuz kıyafetlerde gövde/kol ten zonunu da ten doldurma alanına ekle:
+    if sleeve_type == "sleeveless":
+        skin_fill = valid_mask & (central_neck | chest_v_zone | body_skin_zone)
+    else:
+        skin_fill = valid_mask & (central_neck | chest_v_zone | upper_shoulder_zone)
 
-        t = np.clip((y_grid - y_min_nz) / float(h_nz), 0.0, 1.0)
-        grad_1d = chin_color * (1.0 - t * 0.08)
-        neck_canvas = np.empty((hp, wp, 3), dtype=np.uint8)
-        neck_canvas[:] = np.clip(grad_1d, 0, 255).astype(np.uint8)[:, None, :]
+    if np.any(skin_fill):
+        # Degrade / Alın ten rengi dolgusu
+        skin_canvas = np.empty((hp, wp, 3), dtype=np.uint8)
+        skin_canvas[:] = np.clip(chin_color, 0, 255).astype(np.uint8)
+        clean_person[skin_fill] = skin_canvas[skin_fill]
 
-        clean_person[neck_zone] = neck_canvas[neck_zone]
-
-        nz_u8 = neck_zone.astype(np.uint8) * 255
-        nz_dil = cv2.dilate(nz_u8, np.ones((3, 3), np.uint8), iterations=1)
-        nz_ero = cv2.erode(nz_u8, np.ones((3, 3), np.uint8), iterations=1)
-        seam_mask = cv2.subtract(nz_dil, nz_ero)
+        # 2 piksellik hassas dikiş çizgisi Telea inpaint:
+        sf_u8 = skin_fill.astype(np.uint8) * 255
+        sf_dil = cv2.dilate(sf_u8, np.ones((3, 3), np.uint8), iterations=1)
+        sf_ero = cv2.erode(sf_u8, np.ones((3, 3), np.uint8), iterations=1)
+        seam_mask = cv2.subtract(sf_dil, sf_ero)
+        if parse_map is not None:
+            seam_mask[np.isin(parse_map, [LBL_FACE, LBL_HAIR])] = 0
 
         if np.any(seam_mask > 0):
-            clean_person = cv2.inpaint(clean_person, seam_mask, inpaintRadius=3, flags=cv2.INPAINT_TELEA)
+            clean_person = cv2.inpaint(clean_person, seam_mask, inpaintRadius=2, flags=cv2.INPAINT_TELEA)
 
-    # 5. Omuz Askıları, Boyun İpleri (Halter Strap) ve Gövde Kenarında Kalan Eski Kıyafet Parçaları
-    other_zone = valid_mask & (~neck_zone)
+    # 5. Omuz Askıları, Boyun İpleri ve Gövde Yan Kenarında Kalan Eski Kıyafet Parçaları
+    other_zone = valid_mask & (~skin_fill)
     if hem_y_max is None or hem_y_max <= 0:
         other_zone[int(y_shoulder + 180):, :] = False
 
@@ -806,10 +875,6 @@ def restore_neck_skin(person_bgr: np.ndarray, exposed_old_mask: np.ndarray, pars
             other_dil = cv2.bitwise_and(other_dil, inst_safe * 255)
 
         if np.any(other_dil > 0):
-            # Referans tuvalde (ref_canvas) komşu eski kıyafet (LBL_CLOTH) piksellerinin inpaint sırasında
-            # dışarıya (ör. bel yanındaki kırmızı tişört çıkıntısına) geri bulaşmasını %100 engelle:
-            # - Üst boyun bölgesinde (y < y_shoulder + 20) saç ve kıyafet komşularını chin_color ile maskele,
-            # - Alt gövde/bel yanlarında (y >= y_shoulder + 20) ise eski kıyafet içini arka plan rengiyle (env_col) maskele:
             ref_canvas = clean_person.copy()
             if parse_map is not None:
                 neck_band_non_skin = np.isin(parse_map, [LBL_HAIR, LBL_CLOTH]) & (y_grid < int(y_shoulder + 20))

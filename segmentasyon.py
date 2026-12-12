@@ -43,8 +43,8 @@ def get_general_session():
     return _GENERAL_SESSION
 
 
-def clean_binary_mask(mask: np.ndarray, min_area_ratio: float = 0.05) -> np.ndarray:
-    """Morfolojik operasyonlar ve en büyük bağlı bileşeni tutma (yaka oyuntusunu koruyan filtreleme)."""
+def clean_binary_mask(mask: np.ndarray, min_area_ratio: float = 0.05, cloth_bgr: np.ndarray = None) -> np.ndarray:
+    """Morfolojik operasyonlar ve en büyük bağlı bileşeni tutma (yaka oyuntusunu ve dekolte iç boşluklarını koruyan filtreleme)."""
     m = (mask > 127).astype(np.uint8) * 255
     kernel = np.ones((3, 3), np.uint8)
     m = cv2.morphologyEx(m, cv2.MORPH_OPEN, kernel, iterations=1)
@@ -56,13 +56,42 @@ def clean_binary_mask(mask: np.ndarray, min_area_ratio: float = 0.05) -> np.ndar
         largest_idx = 1 + int(np.argmax(areas))
         m = np.where(labels == largest_idx, 255, 0).astype(np.uint8)
 
-    # Tüm kapalı iç delikleri (göğüs baskısı / logo içindeki beyaz alanlar) doldur;
-    # yaka açıklığı üstten dış arka plana açık olduğu için (h_info[3] == -1) doğal olarak korunur:
+    # Kapalı iç delik kontrolü:
+    # Göğüs baskısı / logo içindeki beyaz harf boşlukları doldurulur;
+    # ancak boyundan bağlamalı (halter-neck) veya dekolteli kıyafetlerin boyun ilmeği içindeki
+    # dış arka plan boşlukları (stüdyo fonu) KORUNUR (asla kumaş sanılıp doldurulmaz):
+    bg_med = None
+    if cloth_bgr is not None and cloth_bgr.ndim == 3:
+        h_c, w_c = cloth_bgr.shape[:2]
+        corners = np.array([
+            cloth_bgr[0, 0], cloth_bgr[0, w_c - 1],
+            cloth_bgr[h_c - 1, 0], cloth_bgr[h_c - 1, w_c - 1],
+            cloth_bgr[0, w_c // 2]
+        ], dtype=np.float32)
+        bg_med = np.median(corners, axis=0)
+
     contours, hierarchy = cv2.findContours(m, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
     if hierarchy is not None:
         for i, h_info in enumerate(hierarchy[0]):
             if h_info[3] >= 0:  # Kapalı iç delik
-                cv2.drawContours(m, [contours[i]], -1, 255, thickness=cv2.FILLED)
+                hole_area = cv2.contourArea(contours[i])
+                is_bg_void = False
+                if bg_med is not None and hole_area >= 25:
+                    hole_mask = np.zeros(m.shape, dtype=np.uint8)
+                    cv2.drawContours(hole_mask, [contours[i]], -1, 255, thickness=cv2.FILLED)
+                    hole_pts = cloth_bgr[hole_mask > 0]
+                    if len(hole_pts) > 15:
+                        hole_med = np.median(hole_pts, axis=0)
+                        dist_to_bg = float(np.linalg.norm(hole_med - bg_med))
+                        hole_sat = float(hole_med.max() - hole_med.min())
+                        bg_luma = float(bg_med.mean())
+                        hole_luma = float(hole_med.mean())
+                        if dist_to_bg < 65.0 or (bg_luma > 140 and hole_luma > 165 and hole_sat < 28) or (bg_luma > 150 and hole_luma > 150 and hole_sat < 35) or (bg_luma < 40 and hole_luma < 40):
+                            is_bg_void = True
+                if not is_bg_void:
+                    cv2.drawContours(m, [contours[i]], -1, 255, thickness=cv2.FILLED)
+                else:
+                    cv2.drawContours(m, [contours[i]], -1, 0, thickness=cv2.FILLED)
     return m
 
 
@@ -84,10 +113,29 @@ def remove_head_and_neck(mask: np.ndarray, cloth_bgr: np.ndarray, pose_estimator
         if bp.available:
             p_map = bp.parse(cloth_bgr)
             if p_map is not None:
-                # Saç (1), ten (2), yüz (3) ve alt kıyafet (5) çıkarılır; üst kıyafet (4) korunur
-                human_non_upper = np.isin(p_map, [1, 2, 3, 5])
-                if np.any(human_non_upper):
-                    cleaned_mask[human_non_upper] = 0
+                # Yüz (3), saç (1) ve alt kıyafet/pantolon (5) doğrudan çıkarılır; ten (2) ise yalnızca gerçek pürüzsüz ten
+                # (düşük lokal kontrast) ise çıkarılır ki leopar/desenli kürk yakalar ten sanılıp silinmesin!
+                face_hair_lower = np.isin(p_map, [1, 3, 5])
+                if np.any(face_hair_lower):
+                    cleaned_mask[face_hair_lower] = 0
+                skin_cand = (p_map == 2) & (cleaned_mask > 0)
+                if np.any(skin_cand):
+                    gray_c = cv2.cvtColor(cloth_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+                    blur_c = cv2.GaussianBlur(gray_c, (7, 7), 1.5)
+                    local_diff = np.abs(gray_c - blur_c)
+                    # Leopar/kürk gibi yüksek dokulu desenlerde local_diff yüksektir; gerçek ten pürüzsüzdür
+                    smooth_skin = skin_cand & (local_diff < 14.0)
+                    cleaned_mask[smooth_skin] = 0
+                # Göbek/bel teni şeridi (crop bluz + kot pantolon): alt yarı merkezde yatay ten şeridi varsa
+                # onun altındaki pantolon/kemer sızıntısını temizle:
+                y_mid_start = int(h * 0.56)
+                x_mid_l, x_mid_r = int(w * 0.35), int(w * 0.65)
+                if y_mid_start < h - 10 and x_mid_r > x_mid_l + 10:
+                    mid_skin_rows = np.mean(p_map[y_mid_start:, x_mid_l:x_mid_r] == 2, axis=1)
+                    hit_rows = np.where(mid_skin_rows > 0.35)[0]
+                    if len(hit_rows) >= 2:
+                        waist_cut_y = y_mid_start + int(hit_rows[0])
+                        cleaned_mask[waist_cut_y:, x_mid_l - int(w * 0.12):min(w, x_mid_r + int(w * 0.12))] = 0
     except Exception:
         pass
 
@@ -112,18 +160,24 @@ def remove_head_and_neck(mask: np.ndarray, cloth_bgr: np.ndarray, pose_estimator
                         cv2.circle(cleaned_mask, (nose_x, nose_y), head_r, 0, -1)
                         neck_cx = 0.6 * neck_cx + 0.4 * float(nose_x)
 
-                    # Mankenin boyun derisi / kolyesi yaka V-açıklığında kalmışsa temizle:
+                    # Mankenin boyun derisi / kolyesi yalnızca omuz çizgisinin ÜSTÜNDEKİ gerçek boyun boşluğunda temizlenir;
+                    # bej/krem/şeftali tonlu kazakların göğüs kısmını ten sanıp dikdörtgen oymamak için:
+                    # alt sınır min(ls_y, rs_y) - sh_w * 0.06 ile sınırlandırılır.
                     y_neck_top = 0
-                    y_neck_bot = min(h, int(max(ls_y, rs_y) + sh_w * 0.12))
-                    x_neck_l = max(0, int(neck_cx - sh_w * 0.20))
-                    x_neck_r = min(w, int(neck_cx + sh_w * 0.20))
-                    if y_neck_bot > y_neck_top and x_neck_r > x_neck_l:
+                    y_neck_bot = min(h, max(1, int(min(ls_y, rs_y) - sh_w * 0.06)))
+                    x_neck_l = max(0, int(neck_cx - sh_w * 0.16))
+                    x_neck_r = min(w, int(neck_cx + sh_w * 0.16))
+                    if y_neck_bot > y_neck_top + 4 and x_neck_r > x_neck_l + 4:
                         roi_bgr = cloth_bgr[y_neck_top:y_neck_bot, x_neck_l:x_neck_r]
                         roi_ycrcb = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2YCrCb)
+                        roi_gray = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+                        roi_blur = cv2.GaussianBlur(roi_gray, (7, 7), 1.5)
+                        roi_tex = np.abs(roi_gray - roi_blur)
                         skin_in_collar = (
                             (roi_ycrcb[:, :, 0] > 60) &
                             (roi_ycrcb[:, :, 1] >= 136) & (roi_ycrcb[:, :, 1] <= 176) &
-                            (roi_ycrcb[:, :, 2] >= 77) & (roi_ycrcb[:, :, 2] <= 127)
+                            (roi_ycrcb[:, :, 2] >= 77) & (roi_ycrcb[:, :, 2] <= 127) &
+                            (roi_tex < 10.0)
                         )
                         rh_n, rw_n = roi_bgr.shape[:2]
                         yg, xg = np.mgrid[0:rh_n, 0:rw_n]
@@ -135,7 +189,7 @@ def remove_head_and_neck(mask: np.ndarray, cloth_bgr: np.ndarray, pose_estimator
                             sub_m[rem_u8 > 0] = 0
                             cleaned_mask[y_neck_top:y_neck_bot, x_neck_l:x_neck_r] = sub_m
 
-    return clean_binary_mask(cleaned_mask)
+    return clean_binary_mask(cleaned_mask, cloth_bgr=cloth_bgr)
 
 
 def _has_human_in_cloth(cloth_bgr: np.ndarray, pose_estimator=None) -> bool:
@@ -328,7 +382,7 @@ def segment_cloth_rembg(cloth_bgr: np.ndarray, cloth_type="upper", pose_estimato
     if corners.max() <= 6.0 and 0.10 < black_ratio < 0.88:
         has_human = _has_human_in_cloth(cloth_bgr, pose_estimator=pose_estimator)
         mask = (cloth_bgr.max(axis=2) > 8).astype(np.uint8) * 255
-        mask = clean_binary_mask(mask)
+        mask = clean_binary_mask(mask, cloth_bgr=cloth_bgr)
         mask = _remove_corner_remnants(mask, cloth_bgr)
         if not has_human:
             cloth_bgr, mask = _enforce_flatlay_symmetry(mask, cloth_bgr, has_model=False)
@@ -359,6 +413,42 @@ def segment_cloth_rembg(cloth_bgr: np.ndarray, cloth_type="upper", pose_estimato
                 alpha = slice_img[:, :, 3]
                 if np.sum(alpha > 15) > (h * w * 0.02):
                     mask = (alpha > 15).astype(np.uint8) * 255
+                    # Üst kıyafet seçiliyken u2net_cloth_seg'in Lower (alt giyim) katmanını maskeden çıkar:
+                    if cloth_type in ("upper", "auto"):
+                        lower_a = out_arr[h:2*h, :, 3]
+                        mask[lower_a > 60] = 0
+                    # Üst kıyafette kürk/fular/leopar yaka gibi parçalar bazen Upper yerine Full katmanında kalır;
+                    # Upper maskesinin en üst yaka bandında Full katmanındaki bitişik parçaları kurtar:
+                    if cloth_type in ("upper", "auto"):
+                        full_a = out_arr[2*h:3*h, :, 3]
+                        u_ys, u_xs = np.where(mask > 0)
+                        if len(u_ys) > 20:
+                            y_u_min = int(u_ys.min())
+                            x_u_min, x_u_max = int(u_xs.min()), int(u_xs.max())
+                            bw_u = max(20, x_u_max - x_u_min)
+                            cx_u = (x_u_min + x_u_max) // 2
+                            y_b1 = max(0, y_u_min - int(h * 0.14))
+                            y_b2 = min(h, y_u_min + int(h * 0.14))
+                            # Yalnızca yaka merkezindeki (%48 genişlik) parçaları kurtar;
+                            # dış omuzlardaki taş duvar / saç artığını alma:
+                            x_b1 = max(0, cx_u - int(bw_u * 0.24))
+                            x_b2 = min(w, cx_u + int(bw_u * 0.24))
+                            if np.any(full_a > 25):
+                                collar_cand = np.zeros_like(mask)
+                                collar_cand[y_b1:y_b2, x_b1:x_b2] = ((full_a[y_b1:y_b2, x_b1:x_b2] > 25).astype(np.uint8) * 255)
+                                mask = cv2.bitwise_or(mask, collar_cand)
+                            # Eğer u2net_cloth_seg kürk/leopar yakayı ne Upper ne Full katmanına almamışsa,
+                            # genel ön plan segmentasyonu (u2netp) ile yaka bölgesindeki kürk/aksesuar parçasını kurtar:
+                            gen_session = get_general_session()
+                            if gen_session is not None and y_b2 > y_b1 and x_b2 > x_b1:
+                                try:
+                                    gen_out = np.array(rembg.remove(pil_img, session=gen_session))
+                                    gen_a = gen_out[:, :, 3]
+                                    gen_collar = np.zeros_like(mask)
+                                    gen_collar[y_b1:y_b2, x_b1:x_b2] = ((gen_a[y_b1:y_b2, x_b1:x_b2] > 80).astype(np.uint8) * 255)
+                                    mask = cv2.bitwise_or(mask, gen_collar)
+                                except Exception:
+                                    pass
         except Exception as e:
             print(f"Cloth seg hatasi: {e}")
 
@@ -405,10 +495,15 @@ def segment_cloth_rembg(cloth_bgr: np.ndarray, cloth_type="upper", pose_estimato
     # İnsan/manken varsa kafa/boyun kısmını temizle, yoksa flat-lay simetri onarımı uygula
     if has_human:
         mask = remove_head_and_neck(mask, cloth_bgr, pose_estimator=pose_estimator)
-    mask = clean_binary_mask(mask)
+    mask = clean_binary_mask(mask, cloth_bgr=cloth_bgr)
     mask = _remove_corner_remnants(mask, cloth_bgr)
     if not has_human:
         cloth_bgr, mask = _enforce_flatlay_symmetry(mask, cloth_bgr, has_model=False)
+
+    # 1 piksellik dış arka plan halesini (koyu kapı/duvar kenar artığı) temizle:
+    if np.sum(mask > 0) > 15000:
+        cross_k = cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))
+        mask = cv2.erode(mask, cross_k, iterations=1)
 
     isolated_cloth = cv2.bitwise_and(cloth_bgr, cloth_bgr, mask=mask)
     return isolated_cloth, mask
@@ -459,7 +554,7 @@ def _remove_corner_remnants(mask: np.ndarray, cloth_bgr: np.ndarray) -> np.ndarr
                 y_hem_open = int(y0_m + bh_m * 0.82)
                 if y_hem_open < h - 5:
                     mask[y_hem_open:, :] = cv2.morphologyEx(mask[y_hem_open:, :], cv2.MORPH_OPEN, np.ones((11, 11), np.uint8))
-                mask = clean_binary_mask(mask)
+                mask = clean_binary_mask(mask, cloth_bgr=cloth_bgr)
     return mask
 
 
@@ -487,7 +582,7 @@ def segment_cloth_unet(cloth_bgr: np.ndarray, unet_model, device="cpu", pose_est
         dominant = max(freq, key=freq.get)
         mask = np.where(pred == dominant, 255, 0).astype(np.uint8)
         mask = cv2.resize(mask, (w, h), interpolation=cv2.INTER_NEAREST)
-        mask = clean_binary_mask(mask)
+        mask = clean_binary_mask(mask, cloth_bgr=cloth_bgr)
         mask = remove_head_and_neck(mask, cloth_bgr, pose_estimator=pose_estimator)
         isolated = cv2.bitwise_and(cloth_bgr, cloth_bgr, mask=mask)
         return isolated, mask
@@ -529,7 +624,7 @@ def segment_cloth_color(cloth_bgr: np.ndarray):
         # Çizgili kıyafet: koyu çizgiler arasındaki açık/beyaz şeritleri dikey morfolojik kapanışla birleştir
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((41, 7), np.uint8), iterations=1)
 
-    mask = clean_binary_mask(mask)
+    mask = clean_binary_mask(mask, cloth_bgr=cloth_bgr)
     isolated = cv2.bitwise_and(cloth_bgr, cloth_bgr, mask=mask)
     return isolated, mask
 
@@ -640,7 +735,7 @@ def detect_cloth_attributes(cloth_bgr: np.ndarray, cloth_mask: np.ndarray, pose_
             transitions = np.sum(np.abs(np.diff(row_m)))
             if transitions >= 4:  # En az 2 ayrı parça (kol + boşluk + gövde)
                 cleft_rows += 1
-        has_sleeve_cleft = cleft_rows >= max(5, int(bbox_h * 0.05))
+        has_sleeve_cleft = cleft_rows >= max(8, int(bbox_h * 0.04))
 
         decisions["details"]["aspect_ratio"] = round(aspect_ratio, 3)
         decisions["details"]["mid_ratio"] = round(mid_ratio, 3)
@@ -649,16 +744,37 @@ def detect_cloth_attributes(cloth_bgr: np.ndarray, cloth_mask: np.ndarray, pose_
         decisions["details"]["cleft_rows"] = int(cleft_rows)
 
         # Tişört ve Kol tipi analizi:
-        # 1. En/Boy oranı aşırı dar ve üst omuz kol çıkıntısı gövdeden darsa kolsuz atlet
-        if aspect_ratio < 0.54 or (aspect_ratio < 0.65 and w_upper < w_mid * 0.82):
+        # Halter / Kolsuz / Askılı Teşhisi (A-Line / Trapezoid / Halter-Neck):
+        top_slice = cloth_mask[ymin:min(ymax, int(ymin + bbox_h * 0.15)), :]
+        top_cols = np.where(top_slice > 0)[1]
+        top_span = (top_cols.max() - top_cols.min()) if len(top_cols) > 0 else 0
+        top_ratio = float(top_span) / max(float(bbox_w), 1.0)
+        decisions["details"]["top_ratio"] = round(top_ratio, 3)
+
+        # 1. Kolsuz / Askılı / Halter Teşhisi:
+        # Bir kıyafetin kolsuz sayılması için kol ayrımı (cleft) OLMAMALIDIR (not has_sleeve_cleft).
+        # - Dar boyun/yaka ilmeği (top_ratio < 0.56) VE alt etek üstten belirgin geniş (w_upper < w_bot * 0.85): Halter yaka / dar askılı
+        # - VEYA en/boy oranı çok dar (aspect_ratio < 0.54)
+        # - VEYA dış kollar alt yarıya hiç uzanmıyorsa (outer_reach < 0.40) ve üst omuz gövdeyle aynı hizada (w_upper <= w_bot * 1.05)
+        is_halter = (top_ratio < 0.56 and w_upper < w_bot * 0.85 and not has_sleeve_cleft)
+        is_sleeveless_narrow = (aspect_ratio < 0.54 and not has_sleeve_cleft)
+        is_tank_top = (outer_reach < 0.40 and not has_sleeve_cleft and aspect_ratio < 0.65)
+
+        if is_halter or is_sleeveless_narrow or is_tank_top:
             decisions["sleeve_type"] = "sleeveless"
-            decisions["label_tr"] = "Kolsuz (Atlet / Askılı)"
-        # 2. Uzun kollu tespiti (mankensiz/düz ürünlerde dış kol uzanımı + alt genişlik korunumu veya koltuk altı yarığı)
-        elif not decisions["has_model"] and (
-            (has_sleeve_cleft and outer_reach > 0.55) or
-            (outer_reach > 0.60 and (mid_ratio > 0.84 or bot_ratio > 0.84) and aspect_ratio > 0.70) or
-            (bot_ratio > 0.86 and mid_ratio > 0.86 and aspect_ratio > 0.72) or
-            (aspect_ratio > 1.30 and bot_ratio > 0.90)
+            decisions["label_tr"] = "Kolsuz (Atlet / Askılı / Halter)"
+        # 2. Uzun kollu eklemli bükme tespiti (mankensiz flat-lay ürünlerde veya bileği kadraj dışı/cepte olan mankenli uzun kollularda):
+        elif (
+            (not decisions["has_model"] and (
+                (has_sleeve_cleft and outer_reach > 0.55) or
+                (outer_reach > 0.62 and (mid_ratio > 0.84 or bot_ratio > 0.84) and aspect_ratio > 0.70)
+            ))
+            or (
+                decisions["has_model"] and (
+                    (has_sleeve_cleft and outer_reach > 0.65) or
+                    (cleft_rows >= 4 and outer_reach > 0.78 and mid_ratio > 0.92 and aspect_ratio > 0.75)
+                )
+            )
         ):
             decisions["sleeve_type"] = "long"
             decisions["label_tr"] = "Uzun Kollu (Gömlek / Kazak / Ceket)"
@@ -704,13 +820,62 @@ def segment_cloth_auto(cloth_bgr: np.ndarray, pose_estimator=None, unet_model=No
     cloth_info = detect_cloth_attributes(cloth_bgr, mask, pose_estimator=pose_estimator)
     cloth_info["method_used"] = method_used
 
-    # 3. Manken tespit edildiyse kafa/boyun temizlenir; mankensiz ise simetri onarımı uygulanır
+    # 3. Manken tespit edildiyse kafa/boyun temizlenir ve alt etek/pantolon taşması ayrılır; mankensiz ise simetri onarımı uygulanır
     base_bgr = isolated if (isolated is not None and np.any(isolated > 0)) else cloth_bgr
     if cloth_info["has_model"]:
         mask = remove_head_and_neck(mask, base_bgr, pose_estimator=pose_estimator)
+        # Mankenli üst kıyafetlerde altta kalan etek/pantolon parçasını (ör. kot etek) ayır:
+        ys_m, xs_m = np.where(mask > 0)
+        if len(xs_m) > 200:
+            y_min_m, y_max_m = int(ys_m.min()), int(ys_m.max())
+            x_min_m, x_max_m = int(xs_m.min()), int(xs_m.max())
+            bh_m = max(1, y_max_m - y_min_m + 1)
+            bw_m = max(1, x_max_m - x_min_m + 1)
+            cx1 = x_min_m + int(bw_m * 0.32)
+            cx2 = x_min_m + int(bw_m * 0.68)
+            u_y1 = y_min_m + int(bh_m * 0.25)
+            u_y2 = y_min_m + int(bh_m * 0.52)
+            u_roi = mask[u_y1:u_y2, cx1:cx2] > 0
+            if np.sum(u_roi) > 80:
+                upper_med = np.median(base_bgr[u_y1:u_y2, cx1:cx2][u_roi], axis=0).astype(np.float32)
+                scan_y1 = y_min_m + int(bh_m * 0.56)
+                diff_rows = []
+                for y_r in range(scan_y1, y_max_m + 1):
+                    r_m = mask[y_r, cx1:cx2] > 0
+                    if np.sum(r_m) >= 8:
+                        r_med = np.median(base_bgr[y_r, cx1:cx2][r_m], axis=0).astype(np.float32)
+                        diff_rows.append((y_r, float(np.linalg.norm(r_med - upper_med))))
+                if len(diff_rows) > max(8, int(bh_m * 0.06)):
+                    # Ardışık en az 6 satır boyunca üst kıyafetten farklı renkte alt giysi başlangıcını bul:
+                    consec = 0
+                    y_cut = None
+                    for idx_r, (yr_val, d_val) in enumerate(diff_rows):
+                        if d_val > 30.0:
+                            consec += 1
+                            if consec == 6:
+                                candidate_cut = diff_rows[idx_r - 5][0]
+                                rem_dists = [d for _, d in diff_rows[idx_r - 5:]]
+                                if len(rem_dists) >= max(8, int(bh_m * 0.06)) and np.mean(np.array(rem_dists) > 28.0) > 0.72:
+                                    y_cut = candidate_cut
+                                    break
+                        else:
+                            consec = 0
+                    if y_cut is not None:
+                        # Alt etek/pantolon rengini örnekle ve çapraz etek ucunun yan kanatlarını da temizle:
+                        skirt_roi = mask[y_cut:y_max_m + 1, cx1:cx2] > 0
+                        if np.sum(skirt_roi) > 20:
+                            skirt_med = np.median(base_bgr[y_cut:y_max_m + 1, cx1:cx2][skirt_roi], axis=0).astype(np.float32)
+                            y_diag = max(y_min_m + int(bh_m * 0.55), y_cut - int(bh_m * 0.18))
+                            band_bgr = base_bgr[y_diag:y_cut, :].astype(np.float32)
+                            d_up = np.linalg.norm(band_bgr - upper_med[None, None, :], axis=2)
+                            d_sk = np.linalg.norm(band_bgr - skirt_med[None, None, :], axis=2)
+                            skirt_px = (d_sk < d_up * 0.90) & (d_up > 26.0)
+                            mask[y_diag:y_cut, :][skirt_px] = 0
+                        mask[y_cut:, :] = 0
     else:
         base_bgr, mask = _enforce_flatlay_symmetry(mask, base_bgr, has_model=False)
 
+    mask = clean_binary_mask(mask, cloth_bgr=base_bgr)
     mask = _remove_corner_remnants(mask, base_bgr)
     isolated = cv2.bitwise_and(base_bgr, base_bgr, mask=mask)
 
